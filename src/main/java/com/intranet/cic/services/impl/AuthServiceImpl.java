@@ -8,8 +8,10 @@ import com.intranet.cic.execeptions.IntranetException;
 import com.intranet.cic.repositories.UserRepository;
 import com.intranet.cic.services.AuditLogService;
 import com.intranet.cic.services.AuthService;
+import com.intranet.cic.services.impl.LoginAttemptService;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import jakarta.annotation.PostConstruct;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,8 +30,9 @@ public class AuthServiceImpl implements AuthService {
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
-    private final AuditLogService auditLogService;   // ← add
-    private final HttpServletRequest httpRequest;     // ← add (Spring injects request-scoped proxy)
+    private final AuditLogService auditLogService;
+    private final HttpServletRequest httpRequest;
+    private final LoginAttemptService loginAttemptService;
 
     @Value("${app.jwt.secret}")
     private String jwtSecret;
@@ -37,36 +40,65 @@ public class AuthServiceImpl implements AuthService {
     @Value("${app.jwt.expiration-ms:86400000}")
     private long jwtExpirationMs;
 
+    /** Used to spend the same hashing time when the email does not exist (prevents timing-based user enumeration). */
+    private String dummyHash;
+
+    @PostConstruct
+    void initDummyHash() {
+        this.dummyHash = passwordEncoder.encode("dummy-password-for-timing");
+    }
+
     @Override
     public LoginResponseDTO login(LoginDTO loginDTO) {
-        String ip        = getClientIp();
-        String userAgent = httpRequest.getHeader("User-Agent");
+        final String email = loginDTO.getEmail() == null ? "" : loginDTO.getEmail().trim();
+        final String ip = getClientIp();
+        final String userAgent = httpRequest.getHeader("User-Agent");
+
+        // 1. Locked? Reject before hitting the DB or checking the password.
+        long wait = loginAttemptService.secondsRemaining(email);
+        if (wait > 0) {
+            log.warn("Login blocked (locked) for email: {}", email);
+            throw new IntranetException(lockedMessage(wait), HttpStatus.TOO_MANY_REQUESTS);
+        }
 
         try {
-            User user = userRepository.findByEmail(loginDTO.getEmail())
-                    .orElseThrow(() -> new IntranetException(
-                            "Invalid email or password", HttpStatus.UNAUTHORIZED));
+            User user = userRepository.findByEmail(email).orElse(null);
 
-            if (!passwordEncoder.matches(loginDTO.getPassword(), user.getPassword())) {
-                log.warn("Failed login attempt for email: {}", loginDTO.getEmail());
+            // 2. Unknown email or wrong password: handled identically.
+            String rawPassword = loginDTO.getPassword() == null ? "" : loginDTO.getPassword();
+            boolean passwordOk;
+            if (user != null) {
+                passwordOk = passwordEncoder.matches(rawPassword, user.getPassword());
+            } else {
+                passwordEncoder.matches(rawPassword, dummyHash); // burn the same time as a real check
+                passwordOk = false;
+            }
 
-                // ── FAILED — wrong password ────────────────────────────────
+            if (!passwordOk) {
+                boolean justLocked = loginAttemptService.recordFailure(email);
+                log.warn("Failed login attempt for email: {}", email);
+
                 auditLogService.record(
-                        user.getUsername(),
-                        user.getName(),
+                        user != null ? user.getUsername() : email,
+                        user != null ? user.getName() : null,
                         AuditLog.EventType.LOGIN_FAILED,
                         AuditLog.EventStatus.FAILURE,
                         ip, userAgent,
-                        "Invalid password"
+                        justLocked ? "Invalid credentials - temporarily locked" : "Invalid credentials"
                 );
 
+                if (justLocked) {
+                    throw new IntranetException(
+                            lockedMessage(loginAttemptService.secondsRemaining(email)),
+                            HttpStatus.TOO_MANY_REQUESTS);
+                }
                 throw new IntranetException("Invalid email or password", HttpStatus.UNAUTHORIZED);
             }
 
+            // 3. Correct password but disabled account (not counted as a brute-force failure).
             if (!user.getActive()) {
-                log.warn("Inactive user attempted login: {}", loginDTO.getEmail());
+                log.warn("Inactive user attempted login: {}", email);
 
-                // ── FAILED — account disabled ──────────────────────────────
                 auditLogService.record(
                         user.getUsername(),
                         user.getName(),
@@ -76,12 +108,15 @@ public class AuthServiceImpl implements AuthService {
                         "Account disabled"
                 );
 
-                throw new IntranetException("Your account has been disabled. Please contact an administrator.", HttpStatus.UNAUTHORIZED);
+                throw new IntranetException(
+                        "Your account has been disabled. Please contact an administrator.",
+                        HttpStatus.UNAUTHORIZED);
             }
 
+            // 4. Success
+            loginAttemptService.recordSuccess(email);
             String token = generateToken(user);
 
-            // ── SUCCESS ────────────────────────────────────────────────────
             auditLogService.record(
                     user.getUsername(),
                     user.getName(),
@@ -105,24 +140,15 @@ public class AuthServiceImpl implements AuthService {
             );
 
         } catch (IntranetException e) {
-            // Record failed login when user isn't even found
-            if (e.getStatus() == HttpStatus.UNAUTHORIZED) {
-                try {
-                    auditLogService.record(
-                            loginDTO.getEmail(),
-                            null,
-                            AuditLog.EventType.LOGIN_FAILED,
-                            AuditLog.EventStatus.FAILURE,
-                            ip, userAgent,
-                            e.getMessage()
-                    );
-                } catch (Exception ignored) {}
-            }
-            throw e;
+            throw e; // already audited at the point it was thrown
         } catch (Exception e) {
-            log.error("Unexpected error during login for email: {}", loginDTO.getEmail(), e);
+            log.error("Unexpected error during login for email: {}", email, e);
             throw new IntranetException("Login failed. Please try again.", HttpStatus.INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private String lockedMessage(long seconds) {
+        return "Too many failed attempts. Please try again in " + seconds + " seconds.";
     }
 
     private String generateToken(User user) {
